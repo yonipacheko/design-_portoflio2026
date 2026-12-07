@@ -1,9 +1,11 @@
 """Checkpoint-three local CMS. No production deployment or auth bypass."""
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 import json
 import secrets
 import logging
+import re
 
 from authlib.integrations.starlette_client import OAuth
 from starlette.applications import Starlette
@@ -24,6 +26,7 @@ from snapshot_sync import sync_published_snapshot
 
 ROOT = Path(__file__).resolve().parent
 ALLOWED_USER = 3479404  # Public GitHub numeric account ID for yonipacheko.
+CASE_CHILDREN = {'project-03.html': {'project-03-ai.html'}}
 
 
 class ResponseHeaders(BaseHTTPMiddleware):
@@ -35,6 +38,58 @@ class ResponseHeaders(BaseHTTPMiddleware):
         response.headers['X-Frame-Options'] = 'DENY'
         response.headers['X-Robots-Tag'] = 'noindex'
         return response
+
+
+class PortfolioAssets(StaticFiles):
+    """Serve only shared presentation assets from the bundled portfolio."""
+
+    async def get_response(self, path, scope):
+        allowed_files = {'styles.css', 'app.js', 'analytics.js', 'analytics-preferences.js'}
+        if path not in allowed_files and not path.startswith('assets/'):
+            raise HTTPException(404)
+        return await super().get_response(path, scope)
+
+
+def scoped_case_study(slug, filename):
+    """Fetch the current public case, keeping its navigation in this version."""
+    url = rendering.PUBLIC_PORTFOLIO + '/' + filename
+    with urlopen(Request(url, headers={'Accept': 'text/html'}), timeout=5) as response:
+        if response.geturl() != url or response.status != 200:
+            raise ValueError('Unexpected case study response')
+        data = response.read(1_000_001)
+    if len(data) > 1_000_000:
+        raise ValueError('Case study is too large')
+    html = data.decode('utf-8')
+    if '<html' not in html.lower():
+        raise ValueError('Unexpected case study content')
+    home = '/for/' + slug + '/index.html'
+    scope = '/for/' + slug + '/'
+    html = html.replace('href="./index.html', 'href="' + home)
+    html = html.replace('href="/index.html', 'href="' + home)
+    case_link = r'href="(?:\./|/|' + re.escape(rendering.PUBLIC_PORTFOLIO) + r'/)(project-[A-Za-z0-9_-]+\.html)(?=[?#"])'
+    html = re.sub(case_link, lambda match: 'href="' + scope + match.group(1), html)
+    html = html.replace('href="./', 'href="' + rendering.PUBLIC_PORTFOLIO + '/')
+    html = html.replace('src="./', 'src="' + rendering.PUBLIC_PORTFOLIO + '/')
+    html = html.replace('data-src="./', 'data-src="' + rendering.PUBLIC_PORTFOLIO + '/')
+    return html
+
+
+def snapshot_projects(slug):
+    """Read a saved version without restoring its old external case links."""
+    path = ROOT.parent.parent / 'dist' / 'for' / slug / 'projects.js'
+    source = path.read_text()
+    prefix = 'window.portfolioProjects = '
+    if not source.startswith(prefix):
+        raise ValueError('Unexpected saved project data')
+    projects = json.loads(source[len(prefix):].rstrip(' ;\r\n'))
+    if not isinstance(projects, list):
+        raise ValueError('Unexpected saved project data')
+    for project in projects:
+        filename = project['caseStudyUrl'].rsplit('/', 1)[-1]
+        if not re.fullmatch(r'project-[A-Za-z0-9_-]+\.html', filename):
+            raise ValueError('Unexpected saved case study')
+        project['caseStudyUrl'] = '/for/' + slug + '/' + filename
+    return projects
 
 
 def create_app(database=None, settings=None):
@@ -137,7 +192,7 @@ def create_app(database=None, settings=None):
 
     async def versions(request):
         identity(request)
-        return JSONResponse({'versions': store.list(), 'projects': list(rendering.CATALOG.values())})
+        return JSONResponse({'versions': store.list(), 'projects': list(rendering.catalog().values())})
 
     async def duplicate(request):
         mutation(request)
@@ -190,7 +245,7 @@ def create_app(database=None, settings=None):
         except Conflict as e:
             raise HTTPException(409, str(e))
         except (ValueError, KeyError, TypeError):
-            raise HTTPException(400, 'Invalid content. Use one to three available projects and valid text fields.')
+            raise HTTPException(400, 'Invalid content. Choose available projects and valid text fields.')
         return JSONResponse(value)
 
     async def version(request):
@@ -199,6 +254,8 @@ def create_app(database=None, settings=None):
             identity(request)
         slug = request.path_params['slug']
         asset = request.path_params.get('asset')
+        if asset and asset != 'projects.js' and asset != 'index.html' and not (asset.startswith('project-') and asset.endswith('.html')):
+            raise HTTPException(404)
         try:
             record = store.get(slug)
         except SupabaseError:
@@ -206,19 +263,44 @@ def create_app(database=None, settings=None):
             # when the Supabase free project is paused or temporarily unavailable.
             if is_preview:
                 raise HTTPException(503, 'The editor is temporarily unavailable')
-            snapshot = ROOT.parent.parent / 'dist' / 'for' / slug / (asset or 'index.html')
-            if snapshot.is_file():
+            try:
+                projects = snapshot_projects(slug)
+            except (OSError, ValueError, KeyError, TypeError):
+                projects = None
+            if projects is not None:
                 if asset == 'projects.js':
-                    return Response(snapshot.read_bytes(), media_type='text/javascript')
-                return HTMLResponse(snapshot.read_text())
-            return HTMLResponse('<h1>This portfolio version is temporarily unavailable.</h1><a href="/">View the general portfolio</a>', 503)
+                    return Response('window.portfolioProjects = ' + json.dumps(projects) + ';\n', media_type='text/javascript')
+                if asset and asset != 'index.html':
+                    allowed = {project['caseStudyUrl'].rsplit('/', 1)[-1] for project in projects}
+                    allowed.update(child for parent in tuple(allowed) for child in CASE_CHILDREN.get(parent, ()))
+                    if asset not in allowed:
+                        raise HTTPException(404)
+                    try:
+                        return HTMLResponse(scoped_case_study(slug, asset))
+                    except Exception:
+                        logging.getLogger('cms.cases').exception('Selected case study could not be loaded')
+                        return HTMLResponse('<h1>This case study is temporarily unavailable.</h1>', 503)
+                snapshot = ROOT.parent.parent / 'dist' / 'for' / slug / 'index.html'
+                if snapshot.is_file():
+                    return HTMLResponse(snapshot.read_text())
+            return HTMLResponse('<h1>This portfolio version is temporarily unavailable.</h1>', 503)
         except KeyError:
-            return HTMLResponse('<h1>This portfolio version is unavailable.</h1><a href="/">View the general portfolio</a>', 404)
+            return HTMLResponse('<h1>This portfolio version is unavailable.</h1>', 404)
         if not is_preview and record['status'] != 'live':
-            return HTMLResponse('<h1>This portfolio version is unavailable.</h1><a href="/">View the general portfolio</a>', 404)
+            return HTMLResponse('<h1>This portfolio version is unavailable.</h1>', 404)
         content = record['draft' if is_preview else 'published']
         if asset == 'projects.js':
             return Response(rendering.selected_projects(content), media_type='text/javascript')
+        if asset and asset != 'index.html':
+            allowed = {rendering.catalog()[key]['caseStudyUrl'].rsplit('/', 1)[-1] for key in content['project_ids']}
+            allowed.update(child for parent in tuple(allowed) for child in CASE_CHILDREN.get(parent, ()))
+            if asset not in allowed:
+                raise HTTPException(404)
+            try:
+                return HTMLResponse(scoped_case_study(slug, asset))
+            except Exception:
+                logging.getLogger('cms.cases').exception('Selected case study could not be loaded')
+                return HTMLResponse('<h1>This case study is temporarily unavailable.</h1>', 503)
         html = rendering.render(content).decode().replace('Checkpoint 2 · Saved local version · Not published', 'Fernando Studio · ' + ('draft preview' if is_preview else 'published version'))
         if is_preview:
             html = html.replace('/for/' + content['slug'] + '/projects.js', '/admin/preview/' + content['slug'] + '/projects.js')
@@ -238,7 +320,7 @@ def create_app(database=None, settings=None):
               Route('/admin/preview/{slug}', version), Route('/admin/preview/{slug}/{asset}', version),
               Mount('/admin/static', app=StaticFiles(directory=ROOT / 'static')),
               Route('/for/{slug}', version), Route('/for/{slug}/{asset}', version),
-              Mount('/', app=StaticFiles(directory=rendering.PORTFOLIO, html=True))]
+              Mount('/', app=PortfolioAssets(directory=rendering.PORTFOLIO))]
     host = urlsplit(base).hostname or '127.0.0.1'
     allowed_hosts = [host, '127.0.0.1', 'localhost']
     middleware = [Middleware(ResponseHeaders), Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts),

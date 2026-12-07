@@ -6,17 +6,141 @@ production storage choice for Vercel's ephemeral functions.
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlsplit, unquote
+from urllib.request import Request, urlopen
 from html import escape
+import ast
 import argparse
 import json
+import logging
 import re
 import sqlite3
+import threading
+import time
 
 ROOT = Path(__file__).resolve().parent
 PORTFOLIO = ROOT.parents[1] / 'dist'
 DATABASE = ROOT / 'local-content.sqlite3'
 PROJECTS = json.loads((ROOT / 'projects.json').read_text())
-CATALOG = {p['number']: p for p in PROJECTS if p.get('caseStudyUrl')}
+PUBLIC_PORTFOLIO = 'https://fernando-product-design-portfolio.vercel.app'
+CATALOG_URL = PUBLIC_PORTFOLIO + '/content.js'
+_catalog_lock = threading.Lock()
+_cached_catalog = None
+_catalog_expires = 0.0
+
+
+def _public_url(value, prefix):
+    if not isinstance(value, str):
+        raise ValueError('Invalid portfolio asset path')
+    path = value.removeprefix('./').removeprefix('/')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./-]*', path) or '..' in path.split('/'):
+        raise ValueError('Invalid portfolio asset path')
+    if not path.startswith(prefix):
+        raise ValueError('Unexpected portfolio asset path')
+    return PUBLIC_PORTFOLIO + '/' + path
+
+
+def _normalize_projects(projects):
+    if not isinstance(projects, list) or not 1 <= len(projects) <= 100:
+        raise ValueError('Invalid portfolio project list')
+    result = {}
+    fields = ('number', 'title', 'category', 'description', 'imageAlt', 'imageClass')
+    for item in projects:
+        if not isinstance(item, dict) or any(not isinstance(item.get(field), str) for field in fields):
+            raise ValueError('Invalid portfolio project')
+        number = item['number']
+        if not re.fullmatch(r'[0-9]{2}', number) or number in result:
+            raise ValueError('Invalid portfolio project number')
+        if not item.get('caseStudyUrl'):
+            continue  # The homepage can show work whose case study is not ready yet.
+        project = {field: item[field][:1000] for field in fields}
+        project['number'] = number
+        project['image'] = _public_url(item.get('image'), 'assets/')
+        project['caseStudyUrl'] = _public_url(item['caseStudyUrl'], 'project-')
+        if not project['caseStudyUrl'].endswith('.html'):
+            raise ValueError('Invalid case study path')
+        result[number] = project
+    if not result:
+        raise ValueError('No available portfolio case studies')
+    return result
+
+
+def _quote_object_keys(source):
+    """Turn a JS object literal into a Python literal without executing JS."""
+    out, quote, escaped, index = [], None, False, 0
+    while index < len(source):
+        char = source[index]
+        if quote:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+            out.append(char)
+        elif char in '{,':
+            out.append(char)
+            start = index + 1
+            key_start = start
+            while key_start < len(source) and source[key_start].isspace():
+                key_start += 1
+            match = re.match(r'[A-Za-z_][A-Za-z0-9_]*', source[key_start:])
+            if match:
+                key_end = key_start + len(match.group())
+                colon = key_end
+                while colon < len(source) and source[colon].isspace():
+                    colon += 1
+                if colon < len(source) and source[colon] == ':':
+                    out.extend((source[start:key_start], repr(match.group()), source[key_end:colon + 1]))
+                    index = colon
+        else:
+            out.append(char)
+        index += 1
+    return ''.join(out)
+
+
+def _live_catalog():
+    request = Request(CATALOG_URL, headers={'Accept': 'text/javascript'})
+    with urlopen(request, timeout=2.5) as response:
+        if response.geturl() != CATALOG_URL:
+            raise ValueError('Unexpected portfolio catalog redirect')
+        source = response.read(256_001)
+    if len(source) > 256_000:
+        raise ValueError('Portfolio catalog is too large')
+    script = source.decode('utf-8-sig')
+    match = re.fullmatch(r'(?:\s|//[^\n]*\n)*window\.portfolioProjects\s*=\s*(\[.*\])\s*;\s*', script, re.S)
+    if not match:
+        raise ValueError('Portfolio catalog has an unexpected format')
+    return _normalize_projects(ast.literal_eval(_quote_object_keys(match.group(1))))
+
+
+# Keep a bundled copy so editing still works if the main site cannot be reached.
+CATALOG = _normalize_projects(PROJECTS)
+
+
+def catalog():
+    global _cached_catalog, _catalog_expires
+    now = time.monotonic()
+    if _cached_catalog is not None and now < _catalog_expires:
+        return _cached_catalog
+    with _catalog_lock:
+        now = time.monotonic()
+        if _cached_catalog is not None and now < _catalog_expires:
+            return _cached_catalog
+        try:
+            live = _live_catalog()
+            # Retain bundled entries used by existing saved versions.
+            _cached_catalog = {**live, **{key: value for key, value in CATALOG.items() if key not in live}}
+            _catalog_expires = now + 30
+        except (OSError, ValueError, SyntaxError, UnicodeError) as error:
+            logging.getLogger('cms.catalog').warning('Using bundled portfolio catalog (%s)', type(error).__name__)
+            _cached_catalog = _cached_catalog or CATALOG
+            _catalog_expires = now + 10
+    return _cached_catalog
+
+
 SEED = {
     'slug': 'fintech',
     'internal_name': 'Fintech opportunities',
@@ -32,8 +156,8 @@ def validate(content):
     if not 1 <= len(content['headline']) <= 150 or not 1 <= len(content['intro']) <= 500:
         raise ValueError('Headline or intro length is invalid')
     ids = content['project_ids']
-    if not 1 <= len(ids) <= 3 or len(set(ids)) != len(ids) or any(i not in CATALOG for i in ids):
-        raise ValueError('Choose one to three distinct available case studies')
+    if not ids or len(set(ids)) != len(ids) or any(i not in catalog() for i in ids):
+        raise ValueError('Choose at least one distinct available case study')
     return content
 
 
@@ -68,11 +192,11 @@ def render(content):
 
 def selected_projects(content):
     projects = []
+    available = catalog()
     for key in content['project_ids']:
-        p = dict(CATALOG[key])
-        for field in ('image', 'caseStudyUrl'):
-            p[field] = '/' + p[field].removeprefix('./')
-        projects.append(p)
+        project = dict(available[key])
+        project['caseStudyUrl'] = '/for/' + content['slug'] + '/' + project['caseStudyUrl'].rsplit('/', 1)[-1]
+        projects.append(project)
     return ('window.portfolioProjects = ' + json.dumps(projects, ensure_ascii=True) + ';\n').encode()
 
 
